@@ -398,7 +398,8 @@ describe('instrumentConsole', function () {
     const log = sinon.spy();
     const warn = sinon.spy();
     const windowMock = { console: { log, warn } };
-    const c = windowMock.console;
+    const c: Record<'log' | 'warn', (...args: any[]) => void> =
+      windowMock.console;
     const first = createInstrumenter({ captureLog: sinon.spy() }, windowMock);
     first.instrumentConsole();
 
