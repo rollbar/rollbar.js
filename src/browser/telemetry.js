@@ -45,16 +45,45 @@ function restore(replacements, type) {
  */
 const CONSOLE_STATE = '_rollbarConsoleState';
 
+/*
+ * While a console call that a listener was given is still running, this
+ * property on the listener holds that call's arguments, so that a wrapper the
+ * same call reaches further down can tell the listener has already had it.
+ */
+const ACTIVE_CALL = '_rollbarConsoleCall';
+
 /**
- * Returns the shared state if `fn` is a Rollbar console wrapper, or undefined.
+ * Returns the shared state if `fn` is the Rollbar wrapper installed on
+ * console `c`, or undefined.
  *
  * Having the property is not enough: wrappers such as `sinon.spy` copy it from
  * the function they wrap, and a Proxy forwards it. The state also records its
- * own wrapper, so only that exact function counts.
+ * own wrapper, so only that exact function counts. It records its console too,
+ * because an iframe can copy its parent's wrapper onto its own console, and
+ * listening there would record the parent's calls as the iframe's.
  */
-function consoleState(fn) {
+function consoleState(fn, c) {
   const state = fn?.[CONSOLE_STATE];
-  return state?.wrapper === fn ? state : undefined;
+  return state && state.wrapper === fn && state.console === c
+    ? state
+    : undefined;
+}
+
+/**
+ * Whether `a` holds the same values as `b`, counting NaN as equal to itself
+ * (Object.is does that too, but old browsers lack it).
+ */
+function sameArgs(a, b) {
+  if (!a || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const bothNaN = a[i] !== a[i] && b[i] !== b[i];
+    if (a[i] !== b[i] && !bothNaN) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function createConsoleWrapper(c, state) {
@@ -63,7 +92,17 @@ function createConsoleWrapper(c, state) {
 
   const wrapper = function () {
     const args = Array.prototype.slice.call(arguments);
+    const called = [];
     for (const listener of state.listeners.slice()) {
+      // One call can reach several wrappers when the app points a method at
+      // another wrapped one, e.g. `console.debug = console.log.bind(console)`.
+      // A listener records it at the first wrapper only. A different message
+      // logged meanwhile, e.g. by another tool's wrapper, is still recorded.
+      if (sameArgs(listener[ACTIVE_CALL], args)) {
+        continue;
+      }
+      called.push([listener, listener[ACTIVE_CALL]]);
+      listener[ACTIVE_CALL] = args;
       try {
         listener(args, state.method);
       } catch (_e) {
@@ -71,8 +110,14 @@ function createConsoleWrapper(c, state) {
         // throws must not skip the others or the app's own console call.
       }
     }
-    if (state.orig) {
-      Function.prototype.apply.call(state.orig, c, args);
+    try {
+      if (state.orig) {
+        Function.prototype.apply.call(state.orig, c, args);
+      }
+    } finally {
+      for (const [listener, previous] of called) {
+        listener[ACTIVE_CALL] = previous;
+      }
     }
   };
   state.wrapper = wrapper;
@@ -89,14 +134,19 @@ function createConsoleWrapper(c, state) {
  */
 function addConsoleListener(c, method, listener) {
   let wrapper = c[method];
-  if (!consoleState(wrapper)) {
-    wrapper = createConsoleWrapper(c, { method, listeners: [], orig: wrapper });
+  if (!consoleState(wrapper, c)) {
+    wrapper = createConsoleWrapper(c, {
+      console: c,
+      method,
+      listeners: [],
+      orig: wrapper,
+    });
     c[method] = wrapper;
   }
   // An app can point several methods at one wrapper, e.g.
   // `console.debug = console.log`. Adding the listener once keeps each call
   // recorded once, at the level of the method the wrapper was installed for.
-  const listeners = consoleState(wrapper).listeners;
+  const listeners = consoleState(wrapper, c).listeners;
   if (listeners.indexOf(listener) === -1) {
     listeners.push(listener);
   }

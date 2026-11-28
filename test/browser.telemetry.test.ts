@@ -371,6 +371,82 @@ describe('instrumentConsole', function () {
     expect(captureLog.callCount).to.eql(2);
     expect(debug.called).to.eql(false);
   });
+
+  it('should record each call once when the app aliases a bound console method', function () {
+    const log = sinon.spy();
+    const debug = sinon.spy();
+    const windowMock = { console: { log, debug } };
+    const first = createInstrumenter({ captureLog: sinon.spy() }, windowMock);
+    first.instrumentConsole();
+
+    windowMock.console.debug = windowMock.console.log.bind(windowMock.console);
+
+    const captureLog = sinon.spy();
+    const second = createInstrumenter({ captureLog }, windowMock);
+    second.instrumentConsole();
+
+    windowMock.console.debug('world');
+    windowMock.console.log('hello');
+    expect(captureLog.args.map((a) => [a[0], a[1]])).to.eql([
+      ['world', 'debug'],
+      ['hello', 'log'],
+    ]);
+    expect(log.args).to.eql([['world'], ['hello']]);
+  });
+
+  it('should record a different message logged from inside another wrapper', function () {
+    const log = sinon.spy();
+    const warn = sinon.spy();
+    const windowMock = { console: { log, warn } };
+    const c = windowMock.console;
+    const first = createInstrumenter({ captureLog: sinon.spy() }, windowMock);
+    first.instrumentConsole();
+
+    const rollbarWarn = c.warn;
+    c.warn = function (...args) {
+      c.log('about to warn');
+      rollbarWarn.apply(c, args);
+    };
+
+    const captureLog = sinon.spy();
+    const second = createInstrumenter({ captureLog }, windowMock);
+    second.instrumentConsole();
+
+    c.warn('careful');
+    expect(captureLog.args.map((a) => [a[0], a[1]])).to.eql([
+      ['careful', 'warning'],
+      ['about to warn', 'log'],
+    ]);
+    expect(log.args).to.eql([['about to warn']]);
+    expect(warn.args).to.eql([['careful']]);
+  });
+
+  it("should not listen on a wrapper installed on another window's console", function () {
+    const parentLog = sinon.spy();
+    const parentWindow = { console: { log: parentLog } };
+    const parentCapture = sinon.spy();
+    createInstrumenter(
+      { captureLog: parentCapture },
+      parentWindow,
+    ).instrumentConsole();
+
+    // An iframe that forwards its console to the parent's before starting
+    // its own client.
+    const frameWindow = { console: { log: parentWindow.console.log } };
+    const frameCapture = sinon.spy();
+    const frame = createInstrumenter({ captureLog: frameCapture }, frameWindow);
+    frame.instrumentConsole();
+    expect(frameWindow.console.log).to.not.equal(parentWindow.console.log);
+
+    parentWindow.console.log('parent');
+    frameWindow.console.log('frame');
+    expect(frameCapture.args.map((a) => a[0])).to.eql(['frame']);
+    expect(parentCapture.args.map((a) => a[0])).to.eql(['parent', 'frame']);
+    expect(parentLog.args).to.eql([['parent'], ['frame']]);
+
+    frame.deinstrumentConsole();
+    expect(frameWindow.console.log).to.equal(parentWindow.console.log);
+  });
 });
 
 describe('instrumentDom', function () {
