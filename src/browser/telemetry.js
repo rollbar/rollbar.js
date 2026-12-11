@@ -35,6 +35,137 @@ function restore(replacements, type) {
   }
 }
 
+/*
+ * Every Instrumenter that instruments a console method shares one wrapper,
+ * which calls each instrumenter's listener and then the original method.
+ * Wrapping once per instrumenter instead made every console call one frame
+ * deeper for each Rollbar client created on the page, until it overflowed the
+ * stack. The shared state is kept on the wrapper so that other copies of the
+ * SDK on the page find it too.
+ */
+const CONSOLE_STATE = '_rollbarConsoleState';
+
+/*
+ * While a console call that a listener was given is still running, this
+ * property on the listener holds that call's arguments, so that a wrapper the
+ * same call reaches further down can tell the listener has already had it.
+ */
+const ACTIVE_CALL = '_rollbarConsoleCall';
+
+/**
+ * Returns the shared state if `fn` is the Rollbar wrapper installed on
+ * console `c`, or undefined.
+ *
+ * Having the property is not enough: wrappers such as `sinon.spy` copy it from
+ * the function they wrap, and a Proxy forwards it. The state also records its
+ * own wrapper, so only that exact function counts. It records its console too,
+ * because an iframe can copy its parent's wrapper onto its own console, and
+ * listening there would record the parent's calls as the iframe's.
+ */
+function consoleState(fn, c) {
+  const state = fn?.[CONSOLE_STATE];
+  return state && state.wrapper === fn && state.console === c
+    ? state
+    : undefined;
+}
+
+/**
+ * Whether `a` holds the same values as `b`, counting NaN as equal to itself
+ * (Object.is does that too, but old browsers lack it).
+ */
+function sameArgs(a, b) {
+  if (!a || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const bothNaN = a[i] !== a[i] && b[i] !== b[i];
+    if (a[i] !== b[i] && !bothNaN) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function createConsoleWrapper(c, state) {
+  // eslint-disable-next-line strict
+  'use strict'; // See https://github.com/rollbar/rollbar.js/pull/778
+
+  const wrapper = function () {
+    const args = Array.prototype.slice.call(arguments);
+    const called = [];
+    for (const listener of state.listeners.slice()) {
+      // One call can reach several wrappers when the app points a method at
+      // another wrapped one, e.g. `console.debug = console.log.bind(console)`.
+      // A listener records it at the first wrapper only. A different message
+      // logged meanwhile, e.g. by another tool's wrapper, is still recorded.
+      if (sameArgs(listener[ACTIVE_CALL], args)) {
+        continue;
+      }
+      called.push([listener, listener[ACTIVE_CALL]]);
+      listener[ACTIVE_CALL] = args;
+      try {
+        listener(args, state.method);
+      } catch (_e) {
+        // Listeners may come from other SDK copies on the page, so one that
+        // throws must not skip the others or the app's own console call.
+      }
+    }
+    try {
+      if (state.orig) {
+        Function.prototype.apply.call(state.orig, c, args);
+      }
+    } finally {
+      for (const [listener, previous] of called) {
+        listener[ACTIVE_CALL] = previous;
+      }
+    }
+  };
+  state.wrapper = wrapper;
+  wrapper[CONSOLE_STATE] = state;
+  return wrapper;
+}
+
+/**
+ * Adds `listener` to the shared wrapper of `c[method]`, installing the
+ * wrapper unless the current method already is one. The wrapper calls
+ * `listener(args, method)` with the method it was installed for.
+ *
+ * @returns {Function} The wrapper, to pass to `removeConsoleListener`.
+ */
+function addConsoleListener(c, method, listener) {
+  let wrapper = c[method];
+  if (!consoleState(wrapper, c)) {
+    wrapper = createConsoleWrapper(c, {
+      console: c,
+      method,
+      listeners: [],
+      orig: wrapper,
+    });
+    c[method] = wrapper;
+  }
+  // An app can point several methods at one wrapper, e.g.
+  // `console.debug = console.log`. Adding the listener once keeps each call
+  // recorded once, at the level of the method the wrapper was installed for.
+  const listeners = consoleState(wrapper, c).listeners;
+  if (listeners.indexOf(listener) === -1) {
+    listeners.push(listener);
+  }
+  return wrapper;
+}
+
+function removeConsoleListener(c, method, wrapper, listener) {
+  const state = wrapper[CONSOLE_STATE];
+  const index = state.listeners.indexOf(listener);
+  if (index !== -1) {
+    state.listeners.splice(index, 1);
+  }
+  // If something else has wrapped the method since, restoring the original
+  // would remove that wrapper too, so leave this one as a pass-through.
+  if (!state.listeners.length && c[method] === wrapper) {
+    c[method] = state.orig;
+  }
+}
+
 function nameFromDescription(description) {
   if (!description || !description.attributes) {
     return null;
@@ -668,7 +799,7 @@ class Instrumenter {
     let b;
     while (this.replacements['log'].length) {
       b = this.replacements['log'].shift();
-      this._window.console[b[0]] = b[1];
+      removeConsoleListener(b[0], b[1], b[2], b[3]);
     }
   }
 
@@ -680,34 +811,25 @@ class Instrumenter {
     const self = this;
     const c = this._window.console;
 
-    function wrapConsole(method) {
-      // eslint-disable-next-line strict
-      'use strict'; // See https://github.com/rollbar/rollbar.js/pull/778
-
-      const orig = c[method];
-      const origConsole = c;
-      const level = method === 'warn' ? 'warning' : method;
-      c[method] = function () {
-        const args = Array.prototype.slice.call(arguments);
-        try {
-          const message = _.formatArgsAsString(args);
-          self.telemeter.captureLog(message, level, null, _.now());
-        } catch (e) {
-          // Telemetry must never prevent the app's own console call. Record
-          // the failure in the payload diagnostics instead of logging it,
-          // since logging would call back into this wrapper.
-          self.diagnostic.captureLog = { error: e?.message };
-        }
-        if (orig) {
-          Function.prototype.apply.call(orig, origConsole, args);
-        }
-      };
-      self.replacements['log'].push([method, orig]);
-    }
+    // One listener for every method, so a wrapper shared by several methods
+    // only records each call once.
+    const listener = function (args, method) {
+      try {
+        const level = method === 'warn' ? 'warning' : method;
+        const message = _.formatArgsAsString(args);
+        self.telemeter.captureLog(message, level, null, _.now());
+      } catch (e) {
+        // Telemetry must never prevent the app's own console call. Record
+        // the failure in the payload diagnostics instead of logging it,
+        // since logging would call back into this wrapper.
+        self.diagnostic.captureLog = { error: e?.message };
+      }
+    };
     const methods = ['debug', 'info', 'warn', 'error', 'log'];
     try {
       for (const m of methods) {
-        wrapConsole(m);
+        const wrapper = addConsoleListener(c, m, listener);
+        this.replacements['log'].push([c, m, wrapper, listener]);
       }
     } catch (e) {
       this.diagnostic.instrumentConsole = { error: e.message };
