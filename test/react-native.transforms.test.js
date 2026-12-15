@@ -41,6 +41,32 @@ describe('handleItemWithError', function () {
       done(e);
     });
   });
+
+  it('should strip the Hermes "address at" prefix from frame filenames', function (done) {
+    var err = new TypeError('Network request failed');
+    err.stack = [
+      'TypeError: Network request failed',
+      '    at anonymous (address at index.android.bundle:1:173131)',
+      '    at onPress (address at /data/user/0/com.example/files/CodePush/2071980d74d1fef682fdab1d1cab345f33f498e3b51f68585c1b0b5469334df7/codepush_android/index.android.bundle:1:9)',
+      '    at dispatchEvent (index.android.bundle:1:202568)',
+    ].join('\n');
+    var item = itemFromArgs(['a message', err]);
+    var options = new Rollbar({}).options;
+    t.handleItemWithError(item, options, function (e, _i) {
+      var frames = item.stackInfo.frames;
+      expect(frames.map((f) => f.filename)).to.eql([
+        'http://reactnativehost/index.android.bundle',
+        'http://reactnativehost/index.android.bundle',
+        'http://reactnativehost/index.android.bundle',
+      ]);
+      expect(frames[0]).to.include({
+        method: 'anonymous',
+        lineno: 1,
+        colno: 173131,
+      });
+      done(e);
+    });
+  });
 });
 describe('_matchFilename', function () {
   var filenames = {

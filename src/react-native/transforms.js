@@ -116,7 +116,8 @@ function _buildFrames(stack, options) {
 
   var frames = [];
   for (const stackFrame of stack) {
-    var filename = stackFrame.url ? _.sanitizeUrl(stackFrame.url) : '<unknown>';
+    var url = _stripHermesAddressPrefix(stackFrame.url);
+    var filename = url ? _.sanitizeUrl(url) : '<unknown>';
     var frame = {
       filename: _rewriteFilename(filename, options),
       lineno: stackFrame.line || null,
@@ -129,6 +130,25 @@ function _buildFrames(stack, options) {
     frames.push(frame);
   }
   return frames;
+}
+
+/**
+ * Removes the `address at ` prefix Hermes puts in front of the bundle path in
+ * its stack frames, e.g. `at foo (address at index.android.bundle:1:2345)`.
+ *
+ * Without this, the filename sent to Rollbar becomes
+ * `http://reactnativehost/address at index.android.bundle`, which matches
+ * neither the default rewrite patterns nor the uploaded source map's
+ * minified URL.
+ *
+ * @param {string} url - the frame URL produced by the stack parser
+ * @returns {string} the URL without the Hermes prefix
+ */
+function _stripHermesAddressPrefix(url) {
+  if (typeof url !== 'string') {
+    return url;
+  }
+  return url.replace(/^address at /, '');
 }
 
 function _rewriteFilename(filename, options) {
