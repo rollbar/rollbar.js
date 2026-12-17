@@ -116,8 +116,7 @@ function _buildFrames(stack, options) {
 
   var frames = [];
   for (const stackFrame of stack) {
-    var url = _stripHermesAddressPrefix(stackFrame.url);
-    var filename = url ? _.sanitizeUrl(url) : '<unknown>';
+    var filename = stackFrame.url ? _.sanitizeUrl(stackFrame.url) : '<unknown>';
     var frame = {
       filename: _rewriteFilename(filename, options),
       lineno: stackFrame.line || null,
@@ -137,27 +136,35 @@ function _buildFrames(stack, options) {
  * its stack frames, e.g. `at foo (address at index.android.bundle:1:2345)`.
  *
  * Without this, the filename sent to Rollbar becomes
- * `http://reactnativehost/address at index.android.bundle`, which matches
- * neither the default rewrite patterns nor the uploaded source map's
- * minified URL.
+ * `http://reactnativehost/address at index.android.bundle`, which doesn't
+ * match the uploaded source map's minified URL.
  *
- * @param {string} url - the frame URL produced by the stack parser
- * @returns {string} the URL without the Hermes prefix
+ * @param {string} filename - the sanitized frame filename
+ * @returns {string} the filename without the Hermes prefix
  */
-function _stripHermesAddressPrefix(url) {
-  if (typeof url !== 'string') {
-    return url;
-  }
-  return url.replace(/^address at /, '');
+function _stripHermesAddressPrefix(filename) {
+  return filename.replace(/^address at /, '');
 }
 
+/**
+ * Builds the `http://reactnativehost/` URL reported for a frame.
+ *
+ * Rewrite patterns are tried against the filename with the Hermes prefix
+ * first, so custom patterns written for the prefixed form, such as the
+ * common `^address at (.*)$` workaround, keep matching. If none match, they
+ * are tried again without the prefix, and otherwise the stripped filename is
+ * used as is.
+ *
+ * @param {string} filename - the sanitized frame filename
+ * @param {Object} options - the notifier options
+ * @returns {string} the URL to report as the frame's filename
+ */
 function _rewriteFilename(filename, options) {
-  var match = filename && filename.match && _matchFilename(filename, options);
-  if (match) {
-    return 'http://reactnativehost/' + match;
-  } else {
-    return 'http://reactnativehost/' + filename;
-  }
+  var stripped = _stripHermesAddressPrefix(filename);
+  var match =
+    _matchFilename(filename, options) ||
+    (stripped !== filename && _matchFilename(stripped, options));
+  return 'http://reactnativehost/' + (match || stripped);
 }
 
 function _matchFilename(filename, options) {
