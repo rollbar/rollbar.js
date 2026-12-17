@@ -131,13 +131,40 @@ function _buildFrames(stack, options) {
   return frames;
 }
 
+/**
+ * Removes the `address at ` prefix Hermes puts in front of the bundle path in
+ * its stack frames, e.g. `at foo (address at index.android.bundle:1:2345)`.
+ *
+ * Without this, the filename sent to Rollbar becomes
+ * `http://reactnativehost/address at index.android.bundle`, which doesn't
+ * match the uploaded source map's minified URL.
+ *
+ * @param {string} filename - the sanitized frame filename
+ * @returns {string} the filename without the Hermes prefix
+ */
+function _stripHermesAddressPrefix(filename) {
+  return filename.replace(/^address at /, '');
+}
+
+/**
+ * Builds the `http://reactnativehost/` URL reported for a frame.
+ *
+ * Rewrite patterns are tried against the filename with the Hermes prefix
+ * first, so custom patterns written for the prefixed form, such as the
+ * common `^address at (.*)$` workaround, keep matching. If none match, they
+ * are tried again without the prefix, and otherwise the stripped filename is
+ * used as is.
+ *
+ * @param {string} filename - the sanitized frame filename
+ * @param {Object} options - the notifier options
+ * @returns {string} the URL to report as the frame's filename
+ */
 function _rewriteFilename(filename, options) {
-  var match = filename && filename.match && _matchFilename(filename, options);
-  if (match) {
-    return 'http://reactnativehost/' + match;
-  } else {
-    return 'http://reactnativehost/' + filename;
-  }
+  var stripped = _stripHermesAddressPrefix(filename);
+  var match =
+    _matchFilename(filename, options) ||
+    (stripped !== filename && _matchFilename(stripped, options));
+  return 'http://reactnativehost/' + (match || stripped);
 }
 
 function _matchFilename(filename, options) {
