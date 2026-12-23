@@ -422,6 +422,52 @@ describe('instrumentConsole', function () {
     expect(warn.args).to.eql([['careful']]);
   });
 
+  it('should record a call the app forwards to another console method', function () {
+    const log = sinon.spy();
+    const error = sinon.spy();
+    const windowMock = { console: { log, error } };
+    const c: Record<'log' | 'error', (...args: any[]) => void> =
+      windowMock.console;
+    // The app forwards error to log through the console before Rollbar
+    // starts, so the client wraps both and sees the call at each.
+    c.error = (...args) => c.log(...args);
+
+    const captureLog = sinon.spy();
+    createInstrumenter({ captureLog }, windowMock).instrumentConsole();
+
+    c.error('checkout step 3');
+    expect(captureLog.args.map((a) => [a[0], a[1]])).to.eql([
+      ['checkout step 3', 'error'],
+      ['checkout step 3', 'log'],
+    ]);
+    expect(log.args).to.eql([['checkout step 3']]);
+    expect(error.called).to.eql(false);
+  });
+
+  it('should record a forwarded call in every client started after the app forwards it', function () {
+    const log = sinon.spy();
+    const debug = sinon.spy();
+    const windowMock = { console: { log, debug } };
+    const c: Record<'log' | 'debug', (...args: any[]) => void> =
+      windowMock.console;
+    c.debug = (...args) => c.log(...args);
+
+    const captureLogs = [sinon.spy(), sinon.spy(), sinon.spy()];
+    for (const captureLog of captureLogs) {
+      createInstrumenter({ captureLog }, windowMock).instrumentConsole();
+    }
+
+    c.debug('checkout step 3');
+    for (const captureLog of captureLogs) {
+      expect(captureLog.args.map((a) => [a[0], a[1]])).to.eql([
+        ['checkout step 3', 'debug'],
+        ['checkout step 3', 'log'],
+      ]);
+    }
+    expect(log.args).to.eql([['checkout step 3']]);
+    expect(debug.called).to.eql(false);
+  });
+
   it("should not listen on a wrapper installed on another window's console", function () {
     const parentLog = sinon.spy();
     const parentWindow = { console: { log: parentLog } };

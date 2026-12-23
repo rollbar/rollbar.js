@@ -47,8 +47,9 @@ const CONSOLE_STATE = '_rollbarConsoleState';
 
 /*
  * While a console call that a listener was given is still running, this
- * property on the listener holds that call's arguments, so that a wrapper the
- * same call reaches further down can tell the listener has already had it.
+ * property on the listener holds that call's arguments and the state of the
+ * wrapper it was given the call at, so that a wrapper the same call reaches
+ * further down can tell whether the listener has already had it.
  */
 const ACTIVE_CALL = '_rollbarConsoleCall';
 
@@ -86,6 +87,33 @@ function sameArgs(a, b) {
   return true;
 }
 
+/**
+ * Whether `listener`, which was given a console call at the wrapper with
+ * state `outer`, should skip the same call when it reaches the wrapper with
+ * state `inner`.
+ *
+ * Before wrappers were shared, each listener had its own wrapper, so it saw a
+ * call once for every one of its wrappers the call went through. Sharing only
+ * changes that when the listener joined a wrapper that was already installed
+ * (it would otherwise have wrapped it) and the call reaches that wrapper
+ * directly instead of through the console, e.g. via an alias the app made with
+ * `console.log.bind(console)`. That is only possible when the outer wrapper's
+ * original method was captured after the inner wrapper was installed, i.e.
+ * when whoever installed the outer wrapper joined the inner one. A forwarder
+ * that looks the method up on the console but was installed between two
+ * clients looks the same from here, so the later client skips that call too.
+ *
+ * A listener that installed `inner` itself, or a call forwarded between two
+ * wrappers installed together, e.g. by an app that sets
+ * `console.error = (...a) => console.log(...a)` before Rollbar starts, is
+ * recorded at each wrapper, as it was before wrappers were shared.
+ */
+function seenAtEarlierWrapper(listener, outer, inner) {
+  const joined = (state, l) =>
+    state.creator !== l && state.listeners.indexOf(l) !== -1;
+  return joined(inner, listener) && joined(inner, outer.creator);
+}
+
 function createConsoleWrapper(c, state) {
   // eslint-disable-next-line strict
   'use strict'; // See https://github.com/rollbar/rollbar.js/pull/778
@@ -96,13 +124,19 @@ function createConsoleWrapper(c, state) {
     for (const listener of state.listeners.slice()) {
       // One call can reach several wrappers when the app points a method at
       // another wrapped one, e.g. `console.debug = console.log.bind(console)`.
-      // A listener records it at the first wrapper only. A different message
-      // logged meanwhile, e.g. by another tool's wrapper, is still recorded.
-      if (sameArgs(listener[ACTIVE_CALL], args)) {
+      // Skip it where the listener wouldn't have seen it before wrappers were
+      // shared. A different message logged meanwhile, e.g. by another tool's
+      // wrapper, is always recorded.
+      const active = listener[ACTIVE_CALL];
+      if (
+        active &&
+        sameArgs(active.args, args) &&
+        seenAtEarlierWrapper(listener, active.state, state)
+      ) {
         continue;
       }
-      called.push([listener, listener[ACTIVE_CALL]]);
-      listener[ACTIVE_CALL] = args;
+      called.push([listener, active]);
+      listener[ACTIVE_CALL] = { args, state };
       try {
         listener(args, state.method);
       } catch (_e) {
@@ -140,6 +174,8 @@ function addConsoleListener(c, method, listener) {
       method,
       listeners: [],
       orig: wrapper,
+      // The listener that installed the wrapper, while it is listening.
+      creator: listener,
     });
     c[method] = wrapper;
   }
@@ -158,6 +194,10 @@ function removeConsoleListener(c, method, wrapper, listener) {
   const index = state.listeners.indexOf(listener);
   if (index !== -1) {
     state.listeners.splice(index, 1);
+  }
+  // Don't keep a removed client alive through the wrapper.
+  if (state.creator === listener) {
+    state.creator = null;
   }
   // If something else has wrapped the method since, restoring the original
   // would remove that wrapper too, so leave this one as a pass-through.
