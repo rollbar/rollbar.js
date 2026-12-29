@@ -2,8 +2,8 @@
   "name": "react-example",
   "version": "0.0.0",
   "scripts": {
-    "build": "webpack --mode production --build",
-    "start": "webpack --mode development --watch --output-path dev"
+    "build": "DISABLE_V8_COMPILE_CACHE=1 webpack --mode production --build",
+    "start": "DISABLE_V8_COMPILE_CACHE=1 webpack --mode development --watch --output-path dev"
   },
   "private": true,
   "devDependencies": {
