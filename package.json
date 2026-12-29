@@ -40,6 +40,10 @@
       },
       "default": "./dist/rollbar.replay.umd.min.js"
     },
+    "./src/react-native/rollbar": {
+      "types": "./index.d.ts",
+      "default": "./src/react-native/rollbar.js"
+    },
     "./src/browser/core": {
       "types": "./src/browser/core.d.ts",
       "require": "./src/browser/core.cjs",
